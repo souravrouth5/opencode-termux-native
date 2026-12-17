@@ -1,0 +1,78 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# OpenCode native launcher for Termux.
+#
+# The official OpenCode binary is a glibc-linked Bun executable. Termux is
+# bionic, so it runs through Termux's glibc loader (glibc-runner). The v2 CLI
+# starts a background server by re-executing itself; under ld.so that fails
+# because /proc/self/exe points at the loader. This launcher starts the server
+# itself and connects the CLI/TUI to it with --server.
+set -u
+
+# Termux's bionic preload (termux-exec) and bionic library paths must not leak
+# into the glibc process; otherwise ld.so tries to load glibc's libc.so linker
+# script and fails with "invalid ELF header".
+unset LD_PRELOAD LD_LIBRARY_PATH
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME="${HOME:-/data/data/com.termux/files/home}"
+GLIBC_PREFIX="$PREFIX/glibc"
+# Pick the loader for this CPU (aarch64: ld-linux-aarch64.so.1, x86_64: ld-linux-x86-64.so.2, ...)
+LD_SO="$(ls "$GLIBC_PREFIX"/lib/ld-linux-*.so.* 2>/dev/null | head -n 1)"
+OPENCODE_BIN="$HOME/.opencode/bin/opencode.orig"
+STATE_DIR="$HOME/.local/state/opencode"
+SERVER_LOG="$STATE_DIR/native-server.log"
+ENV_FILE="$HOME/.config/opencode/native-server.env"
+PORT="${OPENCODE_NATIVE_PORT:-4097}"
+
+if [ ! -x "$OPENCODE_BIN" ]; then
+  echo "opencode: binary not found: $OPENCODE_BIN" >&2
+  exit 1
+fi
+if [ ! -x "$LD_SO" ]; then
+  echo "opencode: Termux glibc loader not found: $LD_SO (install glibc-runner)" >&2
+  exit 1
+fi
+
+mkdir -p "$STATE_DIR" "$(dirname "$ENV_FILE")"
+
+gen_password() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import secrets; print(secrets.token_hex(24))'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 24
+  else
+    head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+# Persistent password for the local-only server.
+if [ ! -s "$ENV_FILE" ] || ! grep -q 'OPENCODE_SERVER_PASSWORD=..' "$ENV_FILE"; then
+  umask 077
+  printf 'OPENCODE_SERVER_PASSWORD=%s\n' "$(gen_password)" >"$ENV_FILE"
+fi
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+export OPENCODE_SERVER_PASSWORD
+
+# Native (bionic) helpers, so child tools do not try to load glibc libraries.
+[ -x "$PREFIX/bin/rg" ] && export OPENCODE_RIPGREP_PATH="$PREFIX/bin/rg"
+
+# The PTY helper is a versioned glibc executable downloaded by OpenCode; the
+# wrapper patches the newest one on demand before executing it.
+[ -x "$HOME/.opencode/bin/opencode-pty" ] && export OPENCODE_PTY_BIN="$HOME/.opencode/bin/opencode-pty"
+export OPENCODE_DISABLE_FILEWATCHER="${OPENCODE_DISABLE_FILEWATCHER:-1}"
+export OPENCODE_DISABLE_AUTOUPDATE="${OPENCODE_DISABLE_AUTOUPDATE:-1}"
+
+server_up() {
+  "$PREFIX/bin/curl" -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/api/info"
+}
+
+if ! server_up; then
+  nohup "$LD_SO" "$OPENCODE_BIN" serve --hostname 127.0.0.1 --port "$PORT" >>"$SERVER_LOG" 2>&1 &
+  for _ in $(seq 1 50); do
+    server_up && break
+    sleep 0.2
+  done
+fi
+
+exec "$LD_SO" "$OPENCODE_BIN" --server "http://127.0.0.1:$PORT" "$@"

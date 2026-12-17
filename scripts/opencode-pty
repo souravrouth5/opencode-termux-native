@@ -1,0 +1,26 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Stable PTY-helper entry point for native OpenCode on Termux.
+# OpenCode downloads versioned glibc PTY helpers; patch the newest one on demand
+# so it can be exec'd directly, then hand over to it.
+set -u
+
+unset LD_PRELOAD LD_LIBRARY_PATH
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME="${HOME:-/data/data/com.termux/files/home}"
+GLIBC_PREFIX="$PREFIX/glibc"
+LD_SO="$(ls "$GLIBC_PREFIX"/lib/ld-linux-*.so.* 2>/dev/null | head -n 1)"
+
+HELPER="$(ls -dt "$HOME"/.cache/opencode/bin/opencode-pty/*/opencode-pty 2>/dev/null | head -n 1)"
+if [ -z "$HELPER" ] || [ ! -x "$HELPER" ]; then
+  echo "opencode-pty: helper not found under $HOME/.cache/opencode/bin/opencode-pty" >&2
+  exit 1
+fi
+
+if [ ! -f "$HELPER.termux-patched" ] && [ -x "$PREFIX/bin/patchelf" ]; then
+  if "$PREFIX/bin/patchelf" --set-interpreter "$LD_SO" --set-rpath "$GLIBC_PREFIX/lib" "$HELPER"; then
+    touch "$HELPER.termux-patched"
+  fi
+fi
+
+exec "$HELPER" "$@"
